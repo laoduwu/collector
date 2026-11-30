@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup
 
 from utils.logger import logger
 from utils.callback import post_callback
-from scrapers.image_downloader import download_to_bytes
+from scrapers.image_downloader import download_to_bytes, _compress_image
 
 try:
     from scrapers.playwright_scraper import PlaywrightScraper
@@ -68,7 +68,10 @@ def _clean_html(html: str) -> str:
         try:
             referer = WECHAT_REFERER if 'mmbiz' in src else None
             fname, raw = download_to_bytes(src, referer=referer)
-            mime = _guess_mime(fname)
+            # 压缩后再内联：原图常有 2-5MB，内联 base64 会让单篇文章膨胀到 16MB，
+            # 撑爆 Supabase 免费额度（500MB），导致整站 402。
+            raw, compressed_mime = _compress_image(raw)
+            mime = compressed_mime or _guess_mime(fname)
             b64 = base64.b64encode(raw).decode('ascii')
             img['src'] = f'data:{mime};base64,{b64}'
         except Exception as e:

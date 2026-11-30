@@ -1,11 +1,73 @@
 """图片下载器"""
 import os
 import hashlib
-from typing import List, Tuple
+from io import BytesIO
+from typing import List, Optional, Tuple
 import requests
 from utils.logger import logger
 from utils.config import config
 from utils.retry import retry_with_backoff
+
+# 内联图片的压缩参数：正文里的图在 Obsidian 中按屏宽显示即可，
+# 原图常常 2-5MB，内联 base64 后单篇文章可达 16MB，
+# 会把 article_queue 撑到 GB 级并触发 Supabase 数据库配额限制。
+MAX_IMAGE_DIM = 1600      # 最长边像素上限
+JPEG_QUALITY = 82        # 重编码质量
+COMPRESS_THRESHOLD = 200 * 1024   # 小于 200KB 的图不重编码
+
+
+def _compress_image(raw: bytes) -> Tuple[bytes, str]:
+    """把过大的图片压缩后返回 (bytes, mime)。
+
+    - 小图（< COMPRESS_THRESHOLD）原样返回，不做无意义的画质损失
+    - 超过 MAX_IMAGE_DIM 的等比缩小
+    - 带透明通道的保留 PNG，其余转 JPEG
+    - 压缩后不比原图小则保留原图（收益为负不做无用功）
+    - 任何异常都回退到原图，不丢图
+
+    mime 返回 '' 表示「沿用调用方推断的 mime」。
+    """
+    if len(raw) < COMPRESS_THRESHOLD:
+        return raw, ''
+
+    try:
+        from PIL import Image
+
+        img = Image.open(BytesIO(raw))
+        img.load()
+
+        # 动图（gif）不重编码，保留原始帧
+        if getattr(img, 'is_animated', False):
+            return raw, ''
+
+        # 缩放（只缩小，不放大）
+        w, h = img.size
+        longest = max(w, h)
+        if longest > MAX_IMAGE_DIM:
+            scale = MAX_IMAGE_DIM / longest
+            img = img.resize(
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                Image.LANCZOS,
+            )
+
+        # 带透明通道的图保留 PNG（转 JPEG 会丢透明）
+        has_alpha = img.mode in ('RGBA', 'LA', 'P')
+        buf = BytesIO()
+        if has_alpha:
+            img.convert('RGBA').save(buf, format='PNG', optimize=True)
+            mime = 'image/png'
+        else:
+            img.convert('RGB').save(buf, format='JPEG', quality=JPEG_QUALITY, optimize=True)
+            mime = 'image/jpeg'
+
+        out = buf.getvalue()
+        if len(out) >= len(raw):
+            # 压缩后反而更大，保留原图
+            return raw, ''
+        return out, mime
+    except Exception as e:
+        logger.warning(f"图片压缩失败，保留原图: {e}")
+        return raw, ''
 
 
 class ImageDownloader:
